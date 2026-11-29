@@ -426,7 +426,21 @@ async function withServer(env, fn) {
   writeModel(path.join(root, "app", "models"), MODEL);
   writeModel(path.join(root, "app", "models"), QUIET);
   const srv = await startServer(root, env);
+  // #179 liveness recorder (test-only, record only): the studio child's own exit/close events, read through srv.liveness().
+  // Owned handle srv.proc only (never a PID); observes, never signals. A failure here makes srv.liveness() return { installed: false } (printed "recorder UNKNOWN").
+  let lvExitT, lvExitCode, lvExitSignal, lvCloseT, lvPre = null;
+  const lvOnExit = (c, sg) => { try { lvExitT = Date.now(); lvExitCode = c; lvExitSignal = sg; } catch (_) { /* record only */ } };
+  const lvOnClose = () => { try { lvCloseT = Date.now(); } catch (_) { /* record only */ } };
+  try {
+    lvPre = srv.proc.exitCode !== null || srv.proc.signalCode !== null;
+    srv.proc.once("exit", lvOnExit); srv.proc.once("close", lvOnClose);
+    Object.defineProperty(srv, "liveness", { enumerable: false, value: () => {
+      try { return Object.freeze({ installed: true, pre: lvPre, exitT: lvExitT, exitCode: lvExitCode, exitSignal: lvExitSignal, closeT: lvCloseT }); } catch (_) { return { installed: false }; }
+    } });
+  } catch (_) { try { Object.defineProperty(srv, "liveness", { enumerable: false, value: () => ({ installed: false }) }); } catch (_) { /* UNKNOWN */ } }
   try { await fn(srv); } finally {
+    try { srv.proc.removeListener("exit", lvOnExit); } catch (_) { /* record only */ }
+    try { srv.proc.removeListener("close", lvOnClose); } catch (_) { /* record only */ }
     try { await request(srv.port, "POST", "/api/stop-backend", { body: {} }); } catch (_) { /* gone */ }
     stopServer(srv);
     try { fs.rmSync(root, { recursive: true, force: true }); } catch (_) { /* Windows */ }
@@ -447,6 +461,90 @@ const txt2img = (port, prompt) => new Promise((resolve) => {
   q.end(d);
 });
 const resources = async (srv) => (await request(srv.port, "GET", "/api/resources")).json;
+// #179 liveness (test-only, record only; see #179). Runs only on a failing path,
+// AFTER the existing diagnostic line, in its own try, as its own "#179 liveness <label>:" line (≤ 600 characters). It never
+// throws, never rejects, never changes a verdict. A probe failure or a missing field reads UNKNOWN; nothing here says why a
+// request failed (an exit seen after a failure is ordering only, never cause).
+const lvWords = (t) => String(t || "").replace(/[A-Za-z]:\\[^\s]*|\/[^\s]*|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, " ")
+  .replace(/[^A-Za-z0-9 _.,:-]/g, " ").replace(/\s+/g, " ").trim();
+function lvCode(e) {
+  try { const c = e == null ? undefined : e.code; return c == null ? "no code" : (String(c).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40) || "no code"); } catch (_) { return "code unreadable"; }
+}
+function lvPortText(port) {
+  try { return String(port).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12) || "empty"; } catch (_) { return "port unreadable"; }
+}
+// probe (c): one GET /api/backend-status, fresh connection, wall-clock 2000 ms bound, body ≤ 64 KiB, never rejects
+function lvProbe(port) {
+  return new Promise((resolve) => {
+    let settled = false, timer = null, req = null;
+    const done = (r) => { if (settled) return; settled = true; try { clearTimeout(timer); } catch (_) { /* */ } try { resolve(Object.freeze(r)); } catch (_) { /* */ } };
+    try {
+      timer = setTimeout(() => { try { done({ r: "TIMEOUT" }); if (req) req.destroy(); } catch (_) { /* */ } }, 2000);
+      req = http.request({ host: "127.0.0.1", port, method: "GET", path: "/api/backend-status", agent: false }, (res) => {
+        try {
+          let n = 0; const bufs = []; let over = false;
+          res.on("error", (e) => { try { done({ r: "ERR " + lvCode(e) }); } catch (_) { /* */ } });
+          res.on("aborted", () => { try { done({ r: "ABORTED" }); } catch (_) { /* */ } });
+          res.on("close", () => { try { done({ r: "CLOSED", status: res.statusCode }); } catch (_) { /* */ } });
+          res.on("data", (c) => { try { n += c.length; if (!over && n <= 65536) bufs.push(c); else if (!over) { over = true; done({ r: "OVERSIZE", status: res.statusCode }); req.destroy(); } } catch (_) { /* */ } });
+          res.on("end", () => {
+            try {
+              let ready = "UNKNOWN", running = "UNKNOWN";
+              try { const j = JSON.parse(Buffer.concat(bufs).toString("utf8")); if (j && typeof j.ready === "boolean") ready = j.ready; if (j && typeof j.running === "boolean") running = j.running; } catch (_) { /* not JSON */ }
+              done({ r: "HTTP", status: res.statusCode, ready, running });
+            } catch (_) { done({ r: "ERR" }); }
+          });
+        } catch (_) { done({ r: "ERR" }); }
+      });
+      req.on("error", (e) => { try { done({ r: "ERR " + lvCode(e) }); } catch (_) { /* */ } });
+      req.on("close", () => { try { done({ r: "CLOSED" }); } catch (_) { /* */ } });
+      req.end();
+    } catch (e) { done({ r: "ERR " + lvCode(e) }); }
+  });
+}
+// close wait: ≤ 500 ms, only when an exit was recorded and close not yet seen; settles once, listener removed, never rejects
+function lvCloseWait(srv, lv) {
+  return new Promise((resolve) => {
+    let settled = false, timer = null; const onClose = () => fin();
+    function fin() { if (settled) return; settled = true; try { clearTimeout(timer); } catch (_) { /* */ } try { srv.proc.removeListener("close", onClose); } catch (_) { /* */ } try { resolve(); } catch (_) { /* */ } }
+    try {
+      if (!lv || lv.exitT === undefined || lv.closeT !== undefined) { fin(); return; }
+      timer = setTimeout(fin, 500); srv.proc.once("close", onClose);
+    } catch (_) { fin(); }
+  });
+}
+// trace (e): last 64 KiB of the studio log, ≤ 3 matching lines, each ≤ 120 characters, through lvWords
+function lvTrace(log) {
+  try {
+    const tail = String(log || "").slice(-65536);
+    const lines = tail.split(/\r?\n/).filter((l) => /Error|uncaught|ERR_|\bE[A-Z]{3,}\b/.test(l)).slice(-3).map((l) => lvWords(l).slice(0, 120));
+    return lines.length ? lines.join(" | ") : "none";
+  } catch (_) { return "unreadable"; }
+}
+const lvNum = (x) => (typeof x === "number" && Number.isFinite(x) ? String(Math.round(x)) : x === null ? "null" : x === undefined ? "none" : "?");
+// one liveness line; lv0/h0 were captured synchronously at block entry; stages are the A/B lookup results (absent for C)
+async function lvEmit(t, label, srv, t0, lv0, h0, stages) {
+  try {
+    const parts = [];
+    const lv = lv0 && lv0.installed === true ? lv0 : null;
+    if (!lv) parts.push("recorder UNKNOWN");
+    else if (lv.pre === true) parts.push("exit before test body (pre)");
+    else if (lv.exitT === undefined) parts.push("exit none recorded");
+    else parts.push(`exit at ${lvNum(lv.exitT - t0)} ms from t0 code ${lvNum(lv.exitCode)} signal ${lvWords(lv.exitSignal) || "none"}`);
+    parts.push(h0 ? `handle exitCode ${lvNum(h0.c)} signalCode ${lvWords(h0.s) || "none"}` : "handle UNKNOWN");
+    const pr = await lvProbe(srv.port);
+    parts.push(`probe ${lvWords(pr.r)}${pr.status !== undefined ? ` status ${lvNum(pr.status)}` : ""}${pr.ready !== undefined ? ` ready ${pr.ready} running ${pr.running}` : ""}`);
+    if (stages) {
+      parts.push(`stage backend-status ${stages.statusDone === true ? `ok port=${lvPortText(stages.port)}` : `error ${lvCode(stages.errStatus)}`}`);
+      parts.push(`stage fake-stats ${stages.statusDone !== true ? "not attempted" : stages.statsDone === true ? "ok" : `error ${lvCode(stages.errStats)}`}`);
+    }
+    let lvNow = null; try { lvNow = srv.liveness(); } catch (_) { lvNow = null; }
+    await lvCloseWait(srv, lvNow && lvNow.installed === true ? lvNow : null);
+    let log = ""; try { log = srv.log(); } catch (_) { log = ""; }
+    parts.push(`trace ${lvTrace(log)}`);
+    t.diagnostic(`#179 liveness ${label}: ${parts.join("; ")}`.slice(0, 600));
+  } catch (_) { try { t.diagnostic(`#179 liveness ${label}: liveness description failed`); } catch (_) { /* never throws */ } }
+}
 // #179 diagnostics (test-only, message only; the same reading as the rollback test below): when any of the concurrent
 // generations did not answer 200, print one bounded, sanitized line — each answer's status or client error code with
 // its time, the studio's error words (why its request to the engine failed), the engine processes' start/listening/exit
@@ -454,13 +552,17 @@ const resources = async (srv) => (await request(srv.port, "GET", "/api/resources
 // assertions. Never throws, never changes a verdict.
 async function diagnoseGenerations(t, srv, all, t0, label) {
   if (!all.some((r) => r.status !== 200)) return;
+  let lv0, h0; try { lv0 = srv.liveness(); h0 = { c: srv.proc.exitCode, s: srv.proc.signalCode }; } catch (_) { lv0 = null; h0 = null; }
   let line;
+  let port; let statusDone = false, statsDone = false; let errStatus, errStats;
   try {
     let stats = null;
-    try { const port = (await request(srv.port, "GET", "/api/backend-status")).json.port; stats = (await request(port, "GET", "/fake/stats")).json; } catch (_) {}
+    try { port = (await request(srv.port, "GET", "/api/backend-status")).json.port; statusDone = true; } catch (e) { errStatus = e; }
+    if (statusDone === true) { try { stats = (await request(port, "GET", "/fake/stats")).json; statsDone = true; } catch (e) { errStats = e; } }
     line = describeRollbackFailures(all, { t0, diag: fakeSdDiag(srv.root), stats, log: srv.log() });
   } catch (_) { line = "description failed"; }
   t.diagnostic(`${label} generations: ${line}`);
+  await lvEmit(t, label, srv, t0, lv0, h0, { statusDone, statsDone, errStatus, errStats, port });
 }
 
 test("server: off by default — no queue, concurrent generations reach the engine at once as before, /api/resources unchanged", async (t) => {
@@ -499,13 +601,17 @@ test("server: USAP_SCHEDULER=off forces the queue off even with engineSlot and i
     // Diagnostics only (a Windows run once answered one of these 502): printed before, and independent of, the
     // unchanged assertions below. Never throws.
     if (all.some((r) => r.status !== 200)) {
+      let lv0, h0; try { lv0 = srv.liveness(); h0 = { c: srv.proc.exitCode, s: srv.proc.signalCode }; } catch (_) { lv0 = null; h0 = null; }
       let line;
+      let port; let statusDone = false, statsDone = false; let errStatus, errStats;
       try {
         let stats = null;
-        try { const port = (await request(srv.port, "GET", "/api/backend-status")).json.port; stats = (await request(port, "GET", "/fake/stats")).json; } catch (_) {}
+        try { port = (await request(srv.port, "GET", "/api/backend-status")).json.port; statusDone = true; } catch (e) { errStatus = e; }
+        if (statusDone === true) { try { stats = (await request(port, "GET", "/fake/stats")).json; statsDone = true; } catch (e) { errStats = e; } }
         line = describeRollbackFailures(all, { t0, diag: fakeSdDiag(srv.root), stats, log: srv.log() });
       } catch (_) { line = "description failed"; }
       t.diagnostic(`rollback generations: ${line}`);
+      await lvEmit(t, "rollback", srv, t0, lv0, h0, { statusDone, statsDone, errStatus, errStats, port });
     }
     for (const r of all) assert.equal(r.status, 200);
   });
@@ -597,9 +703,11 @@ test("server: on (with engineSlot) — one at a time, FIFO, 429 past the limit, 
     const res = await Promise.all(ps);
     sampling = false; await sampler;
     if (res.some((r) => r.status !== 200)) {
+      let lv0, h0; try { lv0 = srv.liveness(); h0 = { c: srv.proc.exitCode, s: srv.proc.signalCode }; } catch (_) { lv0 = null; h0 = null; }
       let line;
       try { line = describeQueueOnDelivery(res, { tLoad, samples, sendGapMs: 150, diag: fakeSdDiag(srv.root), log: srv.log() }); } catch (_) { line = "description failed"; }
       t.diagnostic(`queue-on delivery: ${line}`);
+      await lvEmit(t, "queue-on", srv, tLoad, lv0, h0, null);
     }
     for (const r of res) assert.equal(r.status, 200);
     const ms = res.map((r) => r.ms);
