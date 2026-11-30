@@ -207,12 +207,12 @@ historical first-attempt result.
 * **Cancellations.** Every cancelled attempt-1 job that is a sample under the cohort and sample rules is recorded with
   its run and job IDs and counts as an unsuccessful sample, whatever the reason for cancellation. The cancellation reason
   and any supersession evidence are recorded separately and do not change the sample's result.
-* **Pushes to `main`.** A push to `main` is green on the first attempt when attempt 1 of all eight protected contexts
-  succeeded. The docs, dev-tools and native-runtime workflows are reported separately and do not affect the count. A
+* **Pushes to `main`.** A push to `main` is green on the first attempt when it is GREEN under "Samples and cutoff". The
+  docs, dev-tools and native-runtime workflows are reported separately and do not affect the count. A
   workflow that was not triggered is recorded as DID NOT RUN, not as green. A cancelled or failed protected context, or
   one confirmed missing under "Samples and cutoff", breaks the series. (A confirmed-missing protected context makes the
   rate INCOMPLETE but breaks this series; the asymmetry is intended.) A protected context whose attempt-1 job has not
-  concluded at a report's cutoff is not missing: unless another of its protected contexts makes it BROKEN, that push is
+  concluded at a report's cutoff is not missing: unless the push is BROKEN or INDETERMINATE under "Samples and cutoff", that push is
   PENDING at that cutoff. A protected context whose original result existed but can no longer be established (deleted or
   expired through retention) is not confirmed missing: unless another of its protected contexts makes it BROKEN, that
   push is INDETERMINATE. Neither reason ever makes a push green or broken, and an observed unsuccessful context always
