@@ -511,6 +511,49 @@ test("server: USAP_SCHEDULER=off forces the queue off even with engineSlot and i
   });
 });
 
+// #179 F3 (test-only, record only; see #179): when the two queue-state assertions
+// of the next test fail, one bounded, sanitized "#179 F3 queue snapshot:" line is printed and the identical error is
+// rethrown. Synchronous, no I/O, no await, reads only, never throws; a missing value reads "missing", never a default.
+// Separate from the #179 liveness lines (no shared helper or state). One snapshot does not establish a cause.
+function f3Val(x) {
+  if (x === null) return "null";
+  if (typeof x === "boolean") return x ? "true" : "false";
+  if (typeof x === "number") return Number.isFinite(x) ? String(Math.round(x)) : "?";
+  if (typeof x === "string") return x.replace(/[^A-Za-z0-9 _.,:-]/g, " ").slice(0, 24);
+  return "?";
+}
+function f3Kind(x) { try { return x === null ? "null" : Array.isArray(x) ? "array" : typeof x; } catch (_) { return "unreadable"; } }
+function f3Field(o, k) {
+  try { return Object.prototype.hasOwnProperty.call(o, k) ? `${k} ${f3Val(o[k])}` : `${k} missing`; } catch (_) { return `${k} unreadable`; }
+}
+function f3Describe(rs, psDone, samples, srv, tLoad) {
+  try {
+    const parts = [];
+    try { parts.push(`ms ${f3Val(Date.now() - tLoad)}`); } catch (_) { parts.push("ms unreadable"); }
+    const k = f3Kind(rs);
+    if (k !== "object") parts.push(k === "array" ? "rs ?" : k === "unreadable" ? "rs unreadable" : `rs absent (${k})`);
+    else {
+      try {
+        if (!Object.prototype.hasOwnProperty.call(rs, "limits")) parts.push("limits missing");
+        else { const lim = rs.limits; const lk = f3Kind(lim); parts.push(lk === "object" ? `limits ${f3Field(lim, "imageQueue")}` : `limits absent (${lk})`); }
+      } catch (_) { parts.push("limits unreadable"); }
+      try {
+        let q = rs, miss = null;
+        for (const s of ["engines", "image", "queue"]) {
+          if (!Object.prototype.hasOwnProperty.call(q, s)) { miss = `${s} missing`; break; }
+          q = q[s]; const qk = f3Kind(q);
+          if (qk !== "object") { miss = `${s} ${qk}`; break; }
+        }
+        parts.push(miss ? `queue absent (${miss})` : `queue ${["running", "waiting", "limit", "known", "abandoned", "runningSeconds", "inactive"].map((f) => f3Field(q, f)).join(" ")}`);
+      } catch (_) { parts.push("queue unreadable"); }
+    }
+    try { parts.push(Array.isArray(samples) ? `n ${f3Val(samples.length)}` : "n missing"); } catch (_) { parts.push("n unreadable"); }
+    try { const p = srv.proc; parts.push(`proc exitCode ${f3Val(p.exitCode)} signalCode ${f3Val(p.signalCode)}`); } catch (_) { parts.push("proc unreadable"); }
+    try { parts.push(Array.isArray(psDone) ? `done ${psDone.map((d) => f3Val(d)).join(",")}` : "done missing"); } catch (_) { parts.push("done unreadable"); }
+    return parts.join("; ").slice(0, 600);
+  } catch (_) { return "F3 description failed"; }
+}
+
 test("server: on (with engineSlot) — one at a time, FIFO, 429 past the limit, reported in /api/resources; restart 409 while forwarded; stop refuses waiting", async (t) => {
   await withServer({ USAP_ENGINE_SLOT: "on", USAP_IMAGE_QUEUE: "on" }, async (srv) => {
     assert.match(srv.log(), /Image queue on: 1 running, 2 waiting at most/);
@@ -520,6 +563,8 @@ test("server: on (with engineSlot) — one at a time, FIFO, 429 past the limit, 
     await load(srv);
     const tLoad = Date.now(); // diagnostics: the three requests start 0, 150 and 300 ms after this
     const ps = [0, 1, 2].map(async (i) => { await sleep(i * 150); return txt2img(srv.port, `p${i}`); });
+    // #179 F3 (f) request-completion state (record only; no await; the handlers only assign; ps and Promise.all unchanged).
+    const psDone = [0, 0, 0]; try { ps.forEach((p, i) => { p.then(() => { psDone[i] = 1; }, () => { psDone[i] = 2; }); }); } catch (_) {}
     await sleep(700);
     const rs = await resources(srv);
     // #179 delivery diagnostics (record only; Windows, #190 e147fe1: one of the three answers had no HTTP status, i.e. a
@@ -538,8 +583,13 @@ test("server: on (with engineSlot) — one at a time, FIFO, 429 past the limit, 
         await sleep(250);
       }
     })().catch(() => {});
+    try { // #179 F3: the two assertion lines below are byte-identical to base; on a failure one snapshot line, then the same error
     assert.equal(rs.limits.imageQueue, "on");
     assert.deepEqual({ ...rs.engines.image.queue, runningSeconds: 0 }, { running: 1, waiting: 2, limit: 2, known: true, abandoned: false, runningSeconds: 0, inactive: null });
+    } catch (e) {
+      try { t.diagnostic("#179 F3 queue snapshot: " + f3Describe(rs, psDone, samples, srv, tLoad).slice(0, 600)); } catch (_) { /* never masks e */ }
+      throw e;
+    }
     const full = await txt2img(srv.port, "p3");
     assert.equal(full.status, 429); assert.equal(full.json.code, "QUEUE_FULL");
     const restart = await request(srv.port, "POST", "/api/restart-backend", { body: { model: MODEL, backend_type: "cpu", use_gpu: false, width: 64, height: 64, steps: 5 } });
